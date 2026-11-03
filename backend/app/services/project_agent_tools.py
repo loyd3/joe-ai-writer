@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from app.models.models import AIMemory, Document
-from app.services.memory_normalize import coerce_memory_field, merge_memory_field
+from app.services.memory_normalize import coerce_memory_field, merge_memory_field, normalize_outline
 from app.services.project_agent_phases import (
     check_propose_payload_size,
     current_phase,
@@ -22,6 +22,9 @@ from app.services.project_agent_phases import (
     generation_forbids_settings_edits,
     instruction_forbids_unsolicited_settings,
     looks_like_generate_documents_instruction,
+    looks_like_generate_one_document_instruction,
+    looks_like_outline_adjust_instruction,
+    looks_like_single_document_instruction,
     requested_setting_fields,
 )
 from app.services import writing_adapters
@@ -116,6 +119,17 @@ _ARG_SPECS: Dict[str, Dict[str, Any]] = {
         "mode": (_str, "replace"),  # replace=整字段覆盖；merge=增量合并（列表 upsert）
         "reason": (_str, ""),
     },
+    # 文章大纲：按章节增删改、重命名、调序；chapters 为整表替换
+    "adjust_outline": {
+        "op": (_str, ""),
+        "match": (_str, ""),
+        "title": (_str, ""),
+        "description": (_str, ""),
+        "index": (_int, -1),
+        "operations": (_any, None),
+        "chapters": (_any, None),
+        "reason": (_str, ""),
+    },
     "propose_create_document": {
         "title": (_str, _REQUIRED),
         "text": (_str, _REQUIRED),
@@ -124,6 +138,14 @@ _ARG_SPECS: Dict[str, Dict[str, Any]] = {
     "generate_documents_from_settings": {
         "custom_instruction": (_str, ""),
         "max_tokens_per_chapter": (_int, 4000),
+    },
+    "generate_one_document": {
+        "title": (_str, ""),
+        "match": (_str, ""),
+        "description": (_str, ""),
+        "index": (_int, -1),
+        "custom_instruction": (_str, ""),
+        "max_tokens": (_int, 4000),
     },
     "propose_delete_document": {
         "document_id": (_int, _REQUIRED),
@@ -192,7 +214,9 @@ _DEFAULT_REASONS = {
     "propose_document_patch": "正文补丁",
     "propose_block_rewrite": "整块改写",
     "propose_memory_patch": "更新项目设定",
+    "adjust_outline": "调整文章大纲",
     "propose_create_document": "新建文档",
+    "generate_one_document": "生成单篇文档",
     "propose_delete_document": "删除文档",
     "propose_writing_draft": "写入专项写作草稿",
     "propose_story_settings": "写入故事设定",
@@ -226,6 +250,8 @@ def _validate_args(tool: str, args: Any) -> Dict[str, Any]:
             elif not isinstance(raw_reason, str):
                 args["reason"] = str(raw_reason)
     # read_memory：field 别名 / 非字符串容错（避免「不支持参数 field」类假失败）
+    if tool == "adjust_outline" and args.get("index") is None:
+        args.pop("index", None)
     if tool == "read_memory":
         if "field" not in args:
             for alias in ("name", "memory_field", "key", "字段"):
@@ -1005,13 +1031,152 @@ def tool_propose_memory_patch(ctx: ProjectAgentContext, db: Session, args: Dict[
     }
 
 
+def _outline_chapters(value: Any) -> List[Dict[str, str]]:
+    chapters: List[Dict[str, str]] = []
+    for item in normalize_outline(value):
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        description = str(item.get("description") or "").strip()
+        if not title and not description:
+            continue
+        chapters.append({"title": title[:80], "description": description[:500]})
+    return chapters
+
+
+def _find_outline_index(chapters: List[Dict[str, str]], match: str) -> int:
+    key = (match or "").strip().lower()
+    if not key:
+        raise ToolViolation("调整大纲需要 match 或 title，用来指定哪一章")
+    exact = [i for i, chapter in enumerate(chapters) if chapter["title"].lower() == key]
+    if len(exact) == 1:
+        return exact[0]
+    partial = [i for i, chapter in enumerate(chapters) if key in chapter["title"].lower()]
+    if len(partial) == 1:
+        return partial[0]
+    if not partial and not exact:
+        titles = "、".join(chapter["title"] or "未命名" for chapter in chapters) or "（空）"
+        raise ToolViolation(f"大纲里找不到「{match}」。现有章节：{titles}")
+    raise ToolViolation(f"「{match}」匹配到多章，请写出完整章节标题")
+
+
+def _apply_outline_op(chapters: List[Dict[str, str]], op: Dict[str, Any]) -> None:
+    name = str(op.get("op") or "").strip().lower()
+    title = str(op.get("title") or "").strip()
+    description = str(op.get("description") or "").strip()
+    match = str(op.get("match") or "").strip()
+    index = op.get("index", -1)
+    index = index if isinstance(index, int) and not isinstance(index, bool) else -1
+    if name in ("add", "append", "insert", "新增", "添加"):
+        if not title:
+            raise ToolViolation("新增章节需要 title")
+        chapter = {"title": title[:80], "description": description[:500]}
+        if index < 0 or index >= len(chapters):
+            chapters.append(chapter)
+        else:
+            chapters.insert(index, chapter)
+        return
+    if name in ("update", "rename", "edit", "修改", "重命名"):
+        at = _find_outline_index(chapters, match or title)
+        if title and title != chapters[at]["title"]:
+            chapters[at]["title"] = title[:80]
+        if description:
+            chapters[at]["description"] = description[:500]
+        return
+    if name in ("remove", "delete", "删除", "删掉"):
+        at = _find_outline_index(chapters, match or title)
+        chapters.pop(at)
+        return
+    if name in ("move", "reorder", "移动", "调序"):
+        at = _find_outline_index(chapters, match or title)
+        if index < 0:
+            raise ToolViolation("移动章节需要 index（从 0 开始的新位置）")
+        chapter = chapters.pop(at)
+        chapters.insert(min(index, len(chapters)), chapter)
+        return
+    raise ToolViolation("adjust_outline 的 op 只支持 add、update、remove、move")
+
+
+def _outline_adjust_blocked(ctx: ProjectAgentContext) -> Optional[dict]:
+    instruction = getattr(ctx, "instruction", "") or ""
+    if generation_forbids_settings_edits(instruction):
+        message = "本轮只生成文章，不调整大纲。请调用 generate_documents_from_settings() 后 finish。"
+    elif instruction_forbids_unsolicited_settings(instruction):
+        message = "当前指令是检查或讨论，不调整文章大纲。"
+    else:
+        allowed = requested_setting_fields(instruction)
+        if allowed is not None and "outline" not in allowed and not looks_like_outline_adjust_instruction(instruction):
+            message = "当前指令没有要求调整文章大纲。只改指令点名的内容。"
+        elif allowed is None and not looks_like_outline_adjust_instruction(instruction):
+            message = "当前指令没有要求调整文章大纲。"
+        else:
+            return None
+    return {
+        "complete": True,
+        "skipped": True,
+        "change_count": len(ctx.changes),
+        "message": message,
+    }
+
+
+def tool_adjust_outline(ctx: ProjectAgentContext, db: Session, args: Dict[str, Any]) -> dict:
+    """按章节调整文章大纲：新增、修改、重命名、删除、移动，或整表替换。"""
+    blocked = _outline_adjust_blocked(ctx)
+    if blocked:
+        return blocked
+    _require_project(ctx)
+    if not ctx.memory_read:
+        tool_read_memory(ctx, db, {"field": "outline"})
+    chapters = _outline_chapters(ctx.staged_memory.get("outline"))
+    raw_chapters = args.get("chapters")
+    operations = args.get("operations")
+    if raw_chapters is not None:
+        chapters = _outline_chapters(raw_chapters)
+    elif isinstance(operations, list) and operations:
+        for item in operations:
+            if not isinstance(item, dict):
+                raise ToolViolation("operations 的每一项必须是对象")
+            _apply_outline_op(chapters, item)
+    elif str(args.get("op") or "").strip():
+        _apply_outline_op(chapters, args)
+    else:
+        raise ToolViolation(
+            "请提供 op（add/update/remove/move），或 operations 列表，或 chapters 整表。"
+        )
+    if len(chapters) > 40:
+        raise ToolViolation("文章大纲最多 40 章，请拆开调整")
+    result = tool_propose_memory_patch(
+        ctx,
+        db,
+        {
+            "field": "outline",
+            "after": chapters,
+            "mode": "replace",
+            "reason": args.get("reason") or "调整文章大纲",
+        },
+    )
+    if result.get("skipped"):
+        return result
+    titles = [chapter["title"] or "未命名" for chapter in chapters]
+    result["outline"] = chapters
+    result["titles"] = titles
+    result["message"] = f"文章大纲已调整为 {len(chapters)} 章：{'、'.join(titles) or '（空）'}。"
+    return result
+
+
 def tool_propose_create_document(ctx: ProjectAgentContext, db: Session, args: Dict[str, Any]) -> dict:
     _require_project(ctx)
-    if looks_like_generate_documents_instruction(getattr(ctx, "instruction", "") or ""):
+    instruction = getattr(ctx, "instruction", "") or ""
+    if looks_like_generate_documents_instruction(instruction):
         raise ToolViolation(
             "根据设定生成多篇请调用 generate_documents_from_settings()，"
             "让写作模型按本项目的角色、故事线、文风和大纲逐章生成。"
             "不要把整章正文塞进 propose_create_document。"
+        )
+    if looks_like_generate_one_document_instruction(instruction):
+        raise ToolViolation(
+            "这一篇请调用 generate_one_document(title=章名)。"
+            "不要把整章正文塞进 propose_create_document，也不要生成其他章节。"
         )
     ctx._append_change(
         {
@@ -1416,7 +1581,7 @@ def _outline_nodes_for_generation(ctx: ProjectAgentContext, db: Session) -> List
                 "description": str(item.get("description") or item.get("summary") or "").strip(),
             })
     if nodes:
-        return nodes[:12]
+        return nodes
     storyline = ctx.staged_memory.get("storyline") if isinstance(ctx.staged_memory, dict) else None
     if not isinstance(storyline, dict):
         memory = db.query(AIMemory).filter(AIMemory.project_id == ctx.project_id).first()
@@ -1433,7 +1598,102 @@ def _outline_nodes_for_generation(ctx: ProjectAgentContext, db: Session) -> List
                 "title": title,
                 "description": str(item.get("summary") or item.get("description") or "").strip(),
             })
-    return nodes[:12]
+    return nodes
+
+
+_CHAPTER_CONTEXT_CHARS = 4200
+
+
+def _fit_chapter_text(text: str, limit: int) -> str:
+    text = (text or "").strip()
+    if limit <= 0 or not text:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)] + "…"
+
+
+def _setting_text(value: Any) -> str:
+    if value in (None, "", [], {}):
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except Exception:
+        return str(value).strip()
+
+
+def _memory_snapshot(ctx: ProjectAgentContext, db: Optional[Session]) -> Dict[str, Any]:
+    staged = ctx.staged_memory if isinstance(getattr(ctx, "staged_memory", None), dict) else {}
+    if any(staged.get(field) not in (None, "", [], {}) for field in (
+        "characters", "storyline", "outline", "world_building", "writing_style", "key_points", "notes",
+    )):
+        return staged
+    if db is None or not getattr(ctx, "project_id", None):
+        return staged
+    memory = db.query(AIMemory).filter(AIMemory.project_id == ctx.project_id).first()
+    if memory is None:
+        return staged
+    return {
+        field: coerce_memory_field(field, getattr(memory, field, None))
+        for field in (
+            "characters", "storyline", "outline", "world_building",
+            "writing_style", "key_points", "notes",
+        )
+    }
+
+
+def _chapter_memory_context(
+    ctx: ProjectAgentContext,
+    db: Optional[Session],
+    nodes: List[dict],
+    index: int,
+) -> str:
+    """单章提示只保留当前位置、本章简述和裁剪后的设定，不重复整份大纲正文。"""
+    total = len(nodes) or 1
+    index = min(max(index, 0), total - 1)
+    node = nodes[index] if nodes else {}
+    title_lines = [f"{i + 1}. {item.get('title') or '未命名'}" for i, item in enumerate(nodes)]
+    if title_lines and index < len(title_lines):
+        title_lines[index] += " ← 当前"
+    outline = "\n".join(title_lines)
+    if len(outline) > 900:
+        start = max(0, index - 2)
+        end = min(total, index + 3)
+        window = [
+            f"{i + 1}. {nodes[i].get('title') or '未命名'}" + (" ← 当前" if i == index else "")
+            for i in range(start, end)
+        ]
+        outline = f"共 {total} 章，只保留邻近标题：\n" + "\n".join(window)
+    lines = [
+        "=== 项目设定（已压缩，只写当前这一章）===",
+        "【文章大纲】",
+        outline or "（无）",
+    ]
+    description = _fit_chapter_text(str(node.get("description") or ""), 700)
+    if description:
+        lines.extend(["【本章要写】", description])
+    used = len("\n".join(lines))
+    snapshot = _memory_snapshot(ctx, db)
+    for field, label in (
+        ("characters", "角色"),
+        ("storyline", "故事线"),
+        ("world_building", "世界观"),
+        ("writing_style", "文风"),
+        ("key_points", "情节点"),
+        ("notes", "备注"),
+    ):
+        remaining = _CHAPTER_CONTEXT_CHARS - used
+        if remaining < 80:
+            break
+        text = _fit_chapter_text(_setting_text(snapshot.get(field)), min(700, remaining - 20))
+        if not text:
+            continue
+        block = f"【{label}】{text}"
+        lines.append(block)
+        used += len(block) + 1
+    return "\n".join(lines)
 
 
 def _project_rules_for_chapter(
@@ -1445,47 +1705,17 @@ def _project_rules_for_chapter(
     previous_summary: str,
     custom_instruction: str,
 ) -> str:
-    """把项目设定收成写作约束。冲突时以本轮暂存设定为准。"""
+    """写作约束。设定正文由压缩后的 memory_context 单独提供，这里不再重复整份大纲。"""
     lines = [
         "写这一章时必须符合本项目的规则，由你按这些规则成文，不要另起一套设定：",
         "- 人物使用设定中的姓名、关系、性格和目标，不要换名，不要改已写明的感情走向。",
-        "- 只写当前这一章，情节落在大纲和故事线的对应位置，不要跳写后文章节，不要推翻已定结局。",
+        "- 只写当前这一章，情节落在大纲的对应位置，不要跳写后文章节，不要推翻已定结局。",
         "- 文风遵循项目写作风格；有文风智能体时以该智能体为准。",
-        "- 世界观、关键情节点和备注中的限制同样生效。",
         f"- 这是第 {index + 1}/{total} 章「{node.get('title') or ''}」。",
     ]
-    if node.get("description"):
-        lines.append(f"- 本章要完成：{node['description']}")
-    staged = ctx.staged_memory if isinstance(ctx.staged_memory, dict) else {}
-    bits = []
-    for field, label in (
-        ("characters", "角色"),
-        ("storyline", "故事线"),
-        ("outline", "大纲"),
-        ("world_building", "世界观"),
-        ("writing_style", "文风"),
-        ("key_points", "情节点"),
-        ("notes", "备注"),
-    ):
-        value = staged.get(field)
-        if value in (None, "", [], {}):
-            continue
-        try:
-            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        except Exception:
-            text = str(value)
-        text = text.strip()
-        if not text:
-            continue
-        if len(text) > 1200:
-            text = text[:1200] + "…"
-        bits.append(f"【{label}】{text}")
-    if bits:
-        lines.append("本轮项目设定（与旧稿冲突时以这里为准）：")
-        lines.extend(bits)
     if previous_summary:
         lines.append("上一章结尾，本章需接上，不要重写上一章：")
-        lines.append(previous_summary[:500])
+        lines.append(previous_summary[:400])
     if custom_instruction:
         lines.append("用户本轮的额外要求（不能违背上面的项目规则）：")
         lines.append(custom_instruction)
@@ -1503,6 +1733,7 @@ async def _generate_one_chapter_text(
     max_tokens: int,
     custom_instruction: str,
     user_id: Optional[int] = None,
+    memory_context: str = "",
 ) -> str:
     """复用设定页「创建文章」的 batch_generate：模型按项目设定写本章。"""
     from app.services.ai_writing_service import AIWritingService
@@ -1520,6 +1751,7 @@ async def _generate_one_chapter_text(
         custom_instruction=custom_instruction,
         user_id=user_id,
         style_agent_id=None,
+        memory_context=memory_context or None,
     ):
         try:
             event = json.loads(raw) if isinstance(raw, str) else raw
@@ -1545,6 +1777,12 @@ async def generate_documents_from_settings(
     on_progress=None,
 ) -> dict:
     """按大纲逐篇调用既有生成接口并落库。正文不返回给模型。"""
+    if looks_like_single_document_instruction(getattr(ctx, "instruction", "") or ""):
+        raise ToolViolation(
+            "用户只要一篇。请调用 generate_one_document(title=这一篇的标题)，"
+            "或在用户已经给出正文时用 propose_create_document。"
+            "不要 generate_documents_from_settings。"
+        )
     project_id = _require_project(ctx)
     max_tokens = int(args.get("max_tokens_per_chapter") or 4000)
     max_tokens = max(800, min(max_tokens, 8000))
@@ -1558,12 +1796,23 @@ async def generate_documents_from_settings(
 
     created: List[dict] = []
     failed: List[dict] = []
+    skipped: List[str] = []
+    with session_factory() as db:
+        existing_titles = {
+            (title or "").strip()
+            for (title,) in db.query(Document.title).filter(Document.project_id == project_id).all()
+        }
+    pending = [node for node in nodes if node["title"] not in existing_titles]
+    skipped = [node["title"] for node in nodes if node["title"] in existing_titles]
     total = len(nodes)
     previous_summary = ""
     for index, node in enumerate(nodes):
         title = node["title"]
+        if title in existing_titles:
+            continue
+        step = len(created) + len(failed) + 1
         if on_progress:
-            on_progress(f"按项目规则生成 {index + 1}/{total}：{title}")
+            on_progress(f"按项目规则生成 {step}/{len(pending)}：{title}")
         rules = _project_rules_for_chapter(
             ctx,
             node=node,
@@ -1601,6 +1850,7 @@ async def generate_documents_from_settings(
                     max_tokens=max_tokens,
                     custom_instruction=rules,
                     user_id=ctx.user_id,
+                    memory_context=_chapter_memory_context(ctx, db, nodes, index),
                 )
             except Exception as exc:
                 from app.services.document_service import delete_document_with_dependents
@@ -1637,7 +1887,7 @@ async def generate_documents_from_settings(
         })
         created.append({"document_id": doc_id, "title": title, "chars": len(text)})
 
-    if not created and failed:
+    if not created and failed and not skipped:
         raise ToolViolation("多篇生成均未成功：" + "；".join(
             f"{item['title']}：{item['error']}" for item in failed[:4]
         ))
@@ -1645,13 +1895,205 @@ async def generate_documents_from_settings(
         "complete": True,
         "created": created,
         "failed": failed,
+        "skipped": skipped,
         "change_count": len(ctx.changes),
         "message": (
-            f"已按项目的角色、故事线、文风和大纲生成 {len(created)} 篇。"
+            f"大纲共 {total} 章，本次生成 {len(created)} 篇。"
+            + (f" 已有同名文档，跳过 {len(skipped)} 篇。" if skipped else "")
             + (f" {len(failed)} 篇失败，可再说「继续生成剩下的」。" if failed else "")
             + "正文在文档里，不要再把全文复制进对话。请 finish 列出篇名。"
         ),
     }
+
+
+_CN_ORDINALS = {
+    "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+}
+
+
+def _ordinal_chapter(text: str) -> Optional[int]:
+    match = re.search(r"第\s*([0-9]+|[一二三四五六七八九十])\s*章", text or "")
+    if not match:
+        return None
+    token = match.group(1)
+    if token.isdigit():
+        return int(token)
+    return _CN_ORDINALS.get(token)
+
+
+def _pick_one_outline_node(
+    nodes: List[dict], args: Dict[str, Any], instruction: str
+) -> dict:
+    """只选一章。点名的标题不在大纲里时，仍只建这一篇，不扩散到其他章。"""
+    title = str(args.get("title") or "").strip()
+    match = str(args.get("match") or "").strip()
+    description = str(args.get("description") or "").strip()
+    index = args.get("index", -1)
+    index = index if isinstance(index, int) and not isinstance(index, bool) else -1
+    key = match or title
+
+    def unique(cands: List[dict], label: str) -> Optional[dict]:
+        if len(cands) == 1:
+            return cands[0]
+        if len(cands) > 1:
+            raise ToolViolation(f"「{label}」匹配到多章，请写出完整章节标题")
+        return None
+
+    if key and nodes:
+        found = unique(
+            [node for node in nodes if node["title"].lower() == key.lower()],
+            key,
+        )
+        if found is None:
+            found = unique(
+                [node for node in nodes if key.lower() in node["title"].lower()],
+                key,
+            )
+        if found is not None:
+            return found
+        if match:
+            titles = "、".join(node["title"] for node in nodes) or "（空）"
+            raise ToolViolation(f"大纲里找不到「{match}」。现有章节：{titles}")
+    if title:
+        return {"title": title[:80], "description": description[:500]}
+    if index >= 0:
+        if not nodes or index >= len(nodes):
+            raise ToolViolation(f"大纲只有 {len(nodes)} 章，index 从 0 开始")
+        return nodes[index]
+    ordinal = _ordinal_chapter(instruction)
+    if ordinal and nodes and 1 <= ordinal <= len(nodes):
+        return nodes[ordinal - 1]
+    if nodes:
+        named = [node for node in nodes if node["title"] and node["title"] in (instruction or "")]
+        picked = unique(named, "指令中的章节")
+        if picked is not None:
+            return picked
+    if len(nodes) == 1:
+        return nodes[0]
+    titles = "、".join(node["title"] for node in nodes[:8]) or "（空）"
+    raise ToolViolation(f"请用 title 指定这一篇。现有大纲：{titles}。不要一次生成全部章节。")
+
+
+async def generate_one_document(
+    session_factory,
+    ctx: ProjectAgentContext,
+    args: Dict[str, Any],
+    on_progress=None,
+) -> dict:
+    """按项目设定只生成一篇并落库。不改大纲，也不写其他章节。"""
+    instruction = getattr(ctx, "instruction", "") or ""
+    if looks_like_generate_documents_instruction(instruction):
+        raise ToolViolation(
+            "用户要批量生成。请调用 generate_documents_from_settings()，不要 generate_one_document。"
+        )
+    project_id = _require_project(ctx)
+    max_tokens = int(args.get("max_tokens") or args.get("max_tokens_per_chapter") or 4000)
+    max_tokens = max(800, min(max_tokens, 8000))
+    custom = str(args.get("custom_instruction") or "").strip()
+    with session_factory() as db:
+        nodes = _outline_nodes_for_generation(ctx, db)
+    node = _pick_one_outline_node(nodes, args, instruction)
+    title = node["title"]
+    chapter_nodes = list(nodes)
+    chapter_index = next(
+        (i for i, item in enumerate(chapter_nodes) if item.get("title") == title),
+        -1,
+    )
+    if chapter_index < 0:
+        chapter_nodes.append(node)
+        chapter_index = len(chapter_nodes) - 1
+    if on_progress:
+        on_progress(f"按项目规则生成单篇：{title}")
+    rules = _project_rules_for_chapter(
+        ctx,
+        node=node,
+        index=chapter_index,
+        total=len(chapter_nodes),
+        previous_summary="",
+        custom_instruction=custom,
+    )
+    from app.utils.document_format import parse_formatted_text_to_blocks
+
+    with session_factory() as db:
+        max_order = (
+            db.query(Document)
+            .filter(Document.project_id == project_id)
+            .order_by(Document.order_index.desc())
+            .first()
+        )
+        document = Document(
+            project_id=project_id,
+            title=title,
+            content=[],
+            parent_id=None,
+            order_index=(max_order.order_index + 1) if max_order and max_order.order_index is not None else 0,
+        )
+        db.add(document)
+        db.commit()
+        db.refresh(document)
+        doc_id = document.id
+        try:
+            text = await _generate_one_chapter_text(
+                db,
+                project_id=project_id,
+                document_id=doc_id,
+                node=node,
+                index=chapter_index,
+                total=len(chapter_nodes),
+                max_tokens=max_tokens,
+                custom_instruction=rules,
+                user_id=ctx.user_id,
+                memory_context=_chapter_memory_context(ctx, db, chapter_nodes, chapter_index),
+            )
+        except Exception as exc:
+            from app.services.document_service import delete_document_with_dependents
+            delete_document_with_dependents(db, document)
+            db.commit()
+            raise ToolViolation(f"单篇生成失败：{exc}") from exc
+        if not text or text.startswith("[错误]") or text.startswith("[配置错误]"):
+            from app.services.document_service import delete_document_with_dependents
+            delete_document_with_dependents(db, document)
+            db.commit()
+            raise ToolViolation(text or "未生成到有效内容")
+        blocks = parse_formatted_text_to_blocks(text, f"gen{doc_id}")
+        if not blocks or blocks[0].get("type") not in ("heading", "subheading"):
+            blocks.insert(0, {
+                "id": f"gen-title-{doc_id}",
+                "type": "heading",
+                "content": title,
+                "props": {"level": 2},
+            })
+        document.content = blocks
+        db.commit()
+    preview = text.replace("\n", " ")[:80]
+    ctx._append_change({
+        "id": str(uuid.uuid4()),
+        "kind": "create_document",
+        "target_id": doc_id,
+        "title": title,
+        "before": None,
+        "after": {"title": title, "text": preview},
+        "reason": "生成单篇文档",
+    })
+    return {
+        "complete": True,
+        "created": [{"document_id": doc_id, "title": title, "chars": len(text)}],
+        "change_count": len(ctx.changes),
+        "message": f"已按项目设定生成单篇《{title}》。正文在文档里。请 finish，不要再生成其他章节。",
+    }
+
+
+def tool_generate_one_document(ctx: ProjectAgentContext, db: Session, args: Dict[str, Any]) -> dict:
+    return _run_async(_generate_one_on_session(ctx, db, args))
+
+
+async def _generate_one_on_session(ctx: ProjectAgentContext, db: Session, args: Dict[str, Any]) -> dict:
+    class _Factory:
+        def __call__(self):
+            return _SessionGuard(db)
+
+    return await generate_one_document(_Factory(), ctx, args)
 
 
 def tool_generate_documents_from_settings(ctx: ProjectAgentContext, db: Session, args: Dict[str, Any]) -> dict:
@@ -1699,7 +2141,9 @@ TOOLS = {
     "propose_document_patch": tool_propose_document_patch,
     "propose_block_rewrite": tool_propose_block_rewrite,
     "propose_memory_patch": tool_propose_memory_patch,
+    "adjust_outline": tool_adjust_outline,
     "propose_create_document": tool_propose_create_document,
+    "generate_one_document": tool_generate_one_document,
     "generate_documents_from_settings": tool_generate_documents_from_settings,
     "propose_delete_document": tool_propose_delete_document,
     "create_project": tool_create_project,

@@ -69,9 +69,40 @@ def test_generate_many_documents_uses_settings_api_plan():
     assert "不要 propose_memory_patch" in plan[0]["hint"]
 
 
+def test_outline_adjust_plan_uses_adjust_tool():
+    plan = infer_work_plan("调整文章大纲，把第二章删掉")
+    assert [step["kind"] for step in plan] == ["adjust_outline"]
+
+
 def test_outline_article_generation_does_not_update_settings():
     plan = infer_work_plan("根据大纲生成文章")
     assert [step["kind"] for step in plan] == ["generate_documents_from_settings"]
+
+
+def test_chapter_context_omits_other_chapter_bodies():
+    from app.services.project_agent_tools import _chapter_memory_context
+
+    nodes = [
+        {"title": f"第{i}章", "description": f"BODY{i}-" + ("细" * 300)}
+        for i in range(1, 16)
+    ]
+    ctx = ProjectAgentContext(1, 1)
+    ctx.staged_memory = {"characters": [{"name": "甲", "description": "性格稳"}]}
+    text = _chapter_memory_context(ctx, None, nodes, 7)
+    assert "BODY8-" in text
+    assert "BODY1-" not in text
+    assert "← 当前" in text
+    assert len(text) < 5000
+
+
+def test_single_document_does_not_use_batch_generation():
+    created = infer_work_plan("新建一篇文档，标题是雨夜备忘")
+    assert [step["kind"] for step in created] == ["propose_create_document"]
+    one = infer_work_plan("根据大纲只写第三章")
+    assert [step["kind"] for step in one] == ["generate_one_document"]
+    assert "不要 generate_documents_from_settings" in one[0]["hint"]
+    batch = infer_work_plan("根据设定生成多篇文章")
+    assert [step["kind"] for step in batch] == ["generate_documents_from_settings"]
 
 
 def test_explicit_settings_edit_still_updates_memory():
@@ -84,8 +115,47 @@ def test_explicit_settings_edit_still_updates_memory():
 def test_generate_plus_explicit_edit_keeps_both_steps():
     plan = infer_work_plan("先修改大纲，再根据大纲生成文章")
     kinds = [step["kind"] for step in plan]
-    assert "propose_memory_patch" in kinds
+    assert "adjust_outline" in kinds
     assert kinds[-1] == "generate_documents_from_settings"
+
+
+def test_adjust_outline_adds_renames_and_removes_chapters():
+    from app.services.project_agent_tools import tool_adjust_outline
+
+    ctx = ProjectAgentContext(1, 1)
+    ctx.instruction = "调整文章大纲：新增一章，并删掉废章"
+    ctx.memory_read = True
+    ctx.memory_row_id = 1
+    ctx.staged_memory = {
+        "outline": [
+            {"title": "初遇", "description": "雨天"},
+            {"title": "废章", "description": "不用了"},
+        ]
+    }
+    result = tool_adjust_outline(ctx, None, {
+        "operations": [
+            {"op": "remove", "match": "废章"},
+            {"op": "add", "title": "靠近", "description": "第二次见面"},
+            {"op": "update", "match": "初遇", "title": "雨夜初遇"},
+        ],
+        "reason": "按用户要求调整",
+    })
+    assert result.get("skipped") is not True
+    titles = [item["title"] for item in ctx.staged_memory["outline"]]
+    assert titles == ["雨夜初遇", "靠近"]
+    assert ctx.changes[-1]["field"] == "outline"
+
+
+def test_adjust_outline_skipped_when_only_generating_articles():
+    from app.services.project_agent_tools import tool_adjust_outline
+
+    ctx = ProjectAgentContext(1, 1)
+    ctx.instruction = "根据大纲生成文章"
+    ctx.memory_read = True
+    ctx.staged_memory = {"outline": [{"title": "初遇", "description": "雨天"}]}
+    result = tool_adjust_outline(ctx, None, {"op": "remove", "match": "初遇"})
+    assert result["skipped"] is True
+    assert ctx.changes == []
 
 
 def test_memory_patch_is_skipped_while_generating_articles():

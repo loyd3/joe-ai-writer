@@ -59,6 +59,108 @@ def patch(old='old', new='new'):
                   old_text=old, new_text=new, reason='Improve consistency')
 
 
+def test_generate_one_document_does_not_write_the_other_chapters(store, monkeypatch):
+    from app.services.ai_writing_service import AIWritingService
+    from app.services.project_agent_service import get_run
+
+    seen = []
+
+    async def fake_batch(db, **kwargs):
+        seen.append(kwargs["outline_nodes"])
+        title = kwargs["outline_nodes"][0]["title"]
+        yield json.dumps({
+            "type": "chapter_complete",
+            "chapter_title": title,
+            "chapter_content": f"## {title}\n\n只写这一章。",
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(AIWritingService, "batch_generate", staticmethod(fake_batch))
+    with store() as db:
+        memory = db.query(AIMemory).filter_by(project_id=1).one()
+        memory.outline = [
+            {"title": "初遇", "description": "雨天"},
+            {"title": "靠近", "description": "琴房"},
+            {"title": "分别", "description": "车站"},
+        ]
+        db.commit()
+    run_id, _calls = execute(
+        store,
+        [
+            action("generate_one_document", title="靠近"),
+            action("finish", answer="只生成了靠近"),
+        ],
+        instruction="根据大纲只写第三章",
+    )
+    assert len(seen) == 1
+    assert [node["title"] for node in seen[0]] == ["靠近"]
+    with store() as db:
+        run = get_run(db, 1, 1, run_id)
+        assert run.status == "applied"
+        titles = {doc.title for doc in db.query(Document).filter_by(project_id=1)}
+        assert "靠近" in titles
+        assert "初遇" not in titles
+        assert "分别" not in titles
+
+
+def test_batch_generation_rejects_a_single_document_request(store):
+    from app.services.project_agent_tools import (
+        ProjectAgentContext,
+        ToolViolation,
+        tool_generate_documents_from_settings,
+        tool_propose_create_document,
+    )
+
+    ctx = ProjectAgentContext(1, 1)
+    ctx.instruction = "根据大纲只写一章"
+    with store() as db:
+        with pytest.raises(ToolViolation, match="generate_one_document"):
+            tool_generate_documents_from_settings(ctx, db, {})
+        with pytest.raises(ToolViolation, match="generate_one_document"):
+            tool_propose_create_document(ctx, db, {"title": "靠近", "text": "不应直接写入"})
+        assert db.query(Document).filter_by(project_id=1, title="靠近").count() == 0
+
+
+def test_batch_generation_writes_every_outline_chapter(store, monkeypatch):
+    from app.services.ai_writing_service import AIWritingService
+    from app.services.project_agent_service import get_run
+
+    seen_memory = []
+
+    async def fake_batch(db, **kwargs):
+        seen_memory.append(kwargs.get("memory_context") or "")
+        title = kwargs["outline_nodes"][0]["title"]
+        yield json.dumps({
+            "type": "chapter_complete",
+            "chapter_title": title,
+            "chapter_content": f"## {title}\n\n本章正文。",
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(AIWritingService, "batch_generate", staticmethod(fake_batch))
+    with store() as db:
+        memory = db.query(AIMemory).filter_by(project_id=1).one()
+        memory.outline = [
+            {"title": f"第{index}章", "description": f"BODY{index}-" + ("细" * 80)}
+            for index in range(1, 15)
+        ]
+        db.commit()
+    run_id, _calls = execute(
+        store,
+        [
+            action("generate_documents_from_settings"),
+            action("finish", answer="14 章都写了"),
+        ],
+        instruction="根据大纲生成全部章节",
+    )
+    assert len(seen_memory) == 14
+    assert all("BODY1-" not in item or "← 当前" in item and item.index("BODY1-") > item.index("第1章") for item in seen_memory[1:])
+    assert "BODY2-" not in seen_memory[0]
+    with store() as db:
+        run = get_run(db, 1, 1, run_id)
+        assert run.status == "applied"
+        titles = {doc.title for doc in db.query(Document).filter_by(project_id=1)}
+        assert {f"第{index}章" for index in range(1, 15)} <= titles
+
+
 def test_generate_documents_from_settings_uses_batch_api(store, monkeypatch):
     """多篇正文走既有 batch_generate，不把全文交回模型。"""
     from app.services.ai_writing_service import AIWritingService
@@ -482,6 +584,34 @@ def test_execution_public_payload_has_no_action_envelope(store, reply):
         assert all('```' not in event['message'] for event in result['events'])
 
 
+def test_project_run_list_keeps_newest_first_with_large_payloads(store):
+    from app.models.project_agent import AgentRun
+    from app.services.project_agent_service import list_project_runs
+    now = datetime.utcnow()
+    with store() as db:
+        db.add_all([
+            AgentRun(
+                id='older', user_id=1, project_id=1, conversation_id='c',
+                instruction='first', status='completed',
+                messages=[{'role': 'assistant', 'content': 'x' * 8000}],
+                created_at=now - timedelta(seconds=2),
+            ),
+            AgentRun(
+                id='newer', user_id=1, project_id=1, conversation_id='c',
+                instruction='second', status='completed',
+                created_at=now - timedelta(seconds=1),
+            ),
+            AgentRun(
+                id='other-user', user_id=2, project_id=1, conversation_id='c',
+                instruction='hidden', status='completed', created_at=now,
+            ),
+        ])
+        db.commit()
+        runs = list_project_runs(db, 1, 1)
+        assert [run.id for run in runs] == ['newer', 'older']
+        assert runs[1].messages[0]['content'].startswith('x')
+
+
 def test_bracket_prose_survives_next_turn_history(store):
     from app.models.project_agent import AgentRun
     from app.services.project_agent_service import _load_conversation_messages
@@ -606,8 +736,8 @@ def test_history_drops_prior_tool_json_and_long_prose(store):
         assert len(blob) < 2500
 
 
-def test_overlong_history_is_dropped_for_current_instruction(store):
-    """历史总长超出上限时整段不带入，只留下当前指令给执行循环。"""
+def test_overlong_history_is_compressed_for_current_instruction(store):
+    """历史总长超出上限时压缩更早轮次，最近上下文仍然留下。"""
     from app.models.project_agent import AgentRun
     from app.services.project_agent_service import _load_conversation_messages, MAX_CONTEXT_CHARS
     now = datetime.utcnow()
@@ -626,8 +756,20 @@ def test_overlong_history_is_dropped_for_current_instruction(store):
         db.add_all(rows + [current])
         db.commit()
         history = _load_conversation_messages(db, current, current.instruction)
-        assert history == []
-        assert MAX_CONTEXT_CHARS > 0
+        blob = json.dumps(history, ensure_ascii=False)
+        assert history
+        assert sum(len(m.get("content") or "") for m in history) <= MAX_CONTEXT_CHARS
+        assert any(m.get("role") == "user" and "第11轮" in m["content"] for m in history)
+        compressed = next(m["content"] for m in history if "已压缩" in m["content"])
+        assert "第0轮" in compressed
+        assert "已应用仍需复核" in compressed
+        assert "阶段说明。" * 8 not in compressed
+        assert "阶段说明。" * 80 not in blob
+        long_instruction = "只改 outline。" + ("请保持人物设定不变。" * 400)
+        tight = _load_conversation_messages(db, current, long_instruction)
+        assert tight
+        assert sum(len(m.get("content") or "") for m in tight) <= 1200
+        assert any("第11轮" in m["content"] or "已压缩" in m["content"] for m in tight)
 
 
 def test_history_trimming_retains_status_with_claims_and_equal_timestamps(store):
@@ -643,12 +785,13 @@ def test_history_trimming_retains_status_with_claims_and_equal_timestamps(store)
         db.add_all([previous, current])
         db.commit()
         history = _load_conversation_messages(db, current)
-        assert any('claim-' in m['content'] for m in history)
+        assert any(m['role'] == 'assistant' and 'claim-' in m['content'] for m in history)
         for index, message in enumerate(history):
-            if 'claim-' in message['content']:
-                assert index > 0
-                assert 'proposed' in history[index - 1]['content']
-                assert '未应用' in history[index - 1]['content']
+            if message['role'] != 'assistant' or 'claim-' not in message['content']:
+                continue
+            assert index > 0
+            assert 'proposed' in history[index - 1]['content']
+            assert '未应用' in history[index - 1]['content']
 
 
 @pytest.mark.parametrize('ending', ['plain', 'finish'])

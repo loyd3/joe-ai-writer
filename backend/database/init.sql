@@ -193,6 +193,9 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     INDEX ix_agent_runs_project (project_id),
     INDEX ix_agent_runs_conversation (conversation_id),
     INDEX ix_agent_runs_status_lease (status, lease_until),
+    INDEX ix_agent_runs_project_user_created (project_id, user_id, created_at),
+    INDEX ix_agent_runs_user_scope_created (user_id, scope, created_at),
+    INDEX ix_agent_runs_conversation_created (conversation_id, created_at),
     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci

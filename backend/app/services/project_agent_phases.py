@@ -76,14 +76,66 @@ _SETTINGS_EDIT_RE = re.compile(
 )
 
 
+_EXPLICIT_MULTI_RE = re.compile(
+    r"多篇|多章|各章|每一章|所有章节|全部章节|各篇文章|几篇|全部生成|都生成|一起生成",
+    re.I,
+)
+
+_SINGLE_DOC_RE = re.compile(
+    r"(新建|创建|新增|写|生成).{0,6}(一篇|一个文档|单个文档|这一篇|这一章)|"
+    r"(只|单独|仅).{0,4}(写|生成|创建).{0,8}(一章|一篇|第)|"
+    r"第[0-9０-９一二三四五六七八九十]+章|"
+    r"写一章|新建一章|新增一章|再写一章|创建文档|新建文档",
+    re.I,
+)
+
+# 这一篇要交给写作模型按设定成文，而不是把正文塞进 propose_create_document
+_SINGLE_GENERATE_RE = re.compile(
+    r"(根据|按|用|依照).{0,8}(设定|大纲|故事线)|"
+    r"写一章|生成一篇|生成一章|只写|单独写|"
+    r"第[0-9０-９一二三四五六七八九十]+章",
+    re.I,
+)
+
+
+def looks_like_single_document_instruction(instruction: str) -> bool:
+    """用户只要一篇文档。点名多篇/全部章节时不算。"""
+    text = instruction or ""
+    if _EXPLICIT_MULTI_RE.search(text):
+        return False
+    return bool(_SINGLE_DOC_RE.search(text))
+
+
+def looks_like_generate_one_document_instruction(instruction: str) -> bool:
+    """这一篇应按项目设定生成正文。"""
+    text = instruction or ""
+    return looks_like_single_document_instruction(text) and bool(_SINGLE_GENERATE_RE.search(text))
+
+
 def looks_like_generate_documents_instruction(instruction: str) -> bool:
-    """根据大纲/设定生成文章：只写正文，不改项目设定。"""
+    """根据大纲/设定批量生成文章：只写正文，不改项目设定。单篇请求不算。"""
+    if looks_like_single_document_instruction(instruction):
+        return False
     return bool(_GENERATE_DOCS_RE.search(instruction or ""))
+
+
+_OUTLINE_ADJUST_RE = re.compile(
+    r"(调整|修改|更新|重排|重写|完善|补充|增加|新增|添加|删除|删掉|去掉|合并|拆分|移动|调序|换序)"
+    r".{0,10}大纲|"
+    r"大纲.{0,10}(调整|修改|更新|重排|加一|新增|添加|删除|删掉|去掉|换一下|改一下|调序)",
+    re.I,
+)
+
+
+def looks_like_outline_adjust_instruction(instruction: str) -> bool:
+    """用户要求调整文章大纲（增删改章节、改标题或顺序）。"""
+    return bool(_OUTLINE_ADJUST_RE.search(instruction or ""))
 
 
 def looks_like_settings_edit_instruction(instruction: str) -> bool:
     """用户点名要改大纲或项目设定。"""
-    return bool(_SETTINGS_EDIT_RE.search(instruction or ""))
+    text = instruction or ""
+    return bool(_SETTINGS_EDIT_RE.search(text) or _OUTLINE_ADJUST_RE.search(text))
 
 
 def requested_setting_fields(instruction: str) -> Optional[List[str]]:
@@ -149,6 +201,20 @@ def infer_work_plan(instruction: str) -> List[Dict[str, Any]]:
     }
     if generation_forbids_settings_edits(text):
         return [generate_step]
+    single_step = _single_document_step(text)
+    if (
+        single_step
+        and not looks_like_settings_edit_instruction(text)
+        and not looks_like_reorg_instruction(text)
+    ):
+        return [single_step]
+    if (
+        looks_like_outline_adjust_instruction(text)
+        and not looks_like_generate_documents_instruction(text)
+    ):
+        others = [field for field in (requested_setting_fields(text) or []) if field != "outline"]
+        if not others:
+            return [_memory_step("outline")]
     if (
         not looks_complex_instruction(text)
         and not looks_like_reorg_instruction(text)
@@ -236,17 +302,7 @@ def infer_work_plan(instruction: str) -> List[Dict[str, Any]]:
         matched_fields = ["characters", "storyline"]
 
     for field in matched_fields:
-        steps.append(
-            {
-                "id": f"mem_{field}",
-                "kind": "propose_memory_patch",
-                "field": field,
-                "hint": (
-                    f"本步只调用 propose_memory_patch(field=\"{field}\", mode=\"merge\", after=改动项)；"
-                    f"before 可省略；不要改其他 field，不要新建文档。"
-                ),
-            }
-        )
+        steps.append(_memory_step(field))
 
     if re.search(r"新章|新建.{0,4}章|续写|写一章|写两章|再写.{0,6}章", text):
         steps.append(
@@ -285,7 +341,39 @@ def looks_like_read_all_plan(text: str) -> bool:
     )
 
 
+def _single_document_step(text: str) -> Optional[Dict[str, Any]]:
+    if not looks_like_single_document_instruction(text):
+        return None
+    if looks_like_generate_one_document_instruction(text):
+        return {
+            "id": "generate_one",
+            "kind": "generate_one_document",
+            "hint": (
+                "只调用 generate_one_document(title=这一篇的标题) 生成一篇，然后 finish。"
+                "不要 generate_documents_from_settings，不要改大纲或其他设定。"
+            ),
+        }
+    return {
+        "id": "create_one",
+        "kind": "propose_create_document",
+        "hint": (
+            "只调用 propose_create_document 新建这一篇。title 和 text 只包含这一篇。"
+            "不要 generate_documents_from_settings，不要改设定。"
+        ),
+    }
+
+
 def _memory_step(field: str) -> Dict[str, Any]:
+    if field == "outline":
+        return {
+            "id": "adjust_outline",
+            "kind": "adjust_outline",
+            "field": "outline",
+            "hint": (
+                "调用 adjust_outline 调整文章大纲：可新增、修改、重命名、删除或移动章节。"
+                "不要改其他设定，不要生成正文。"
+            ),
+        }
     return {
         "id": f"mem_{field}",
         "kind": "propose_memory_patch",
@@ -344,6 +432,8 @@ def advance_work_plan(ctx, tool: str, args: Optional[Dict[str, Any]] = None) -> 
     kind = step.get("kind")
     if tool != kind:
         return False
+    if kind == "adjust_outline" and tool == "propose_memory_patch" and args.get("field") == "outline":
+        tool = "adjust_outline"
     if kind == "propose_memory_patch":
         expected = step.get("field")
         if expected and args.get("field") != expected:

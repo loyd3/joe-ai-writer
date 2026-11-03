@@ -14,7 +14,7 @@ import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
@@ -80,13 +80,15 @@ SYSTEM_PROMPT = """你是「墨心」写作项目的智能编辑搭档「小墨�
 - search_project(query, offset=0, limit=10)：字面量检索正文与设定。
 - propose_document_patch(document_id, block_id, old_text, new_text, reason="")：正文补丁。old_text 须在目标块恰好出现一次。
 - propose_block_rewrite(document_id, block_id, new_content, reason="")：整块重写（润色/改写/扩写一段时优先用它，不必精确抠 old_text）。
+- adjust_outline(op, match="", title="", description="", index=-1, operations=null, chapters=null, reason="")：调整文章大纲。op 为 add / update / remove / move。match 是现有章节标题。index 从 0 开始。一次可传 operations 数组，或用 chapters 替换整份大纲。只在用户要求改大纲时调用，然后 finish。不要改其他设定，也不要因此去改已生成的正文。
 - propose_memory_patch(field, after, before=null, mode="replace", reason="")：更新项目设定。
   · field：characters / storyline / outline / world_building / writing_style / key_points / notes
   · mode="merge"：增量合并（人物/情节点按 name·title upsert；故事线合并 stages；文本追加）。只传新增或改动项即可，不必回传整字段。
   · mode="replace"：整字段覆盖（慎用，大字段易截断）。
   · before 可省略（服务端用暂存基线）。每次只改 1 个 field。
-- propose_create_document(title, text, reason="")：新建一篇短文档提案。不要用它一次写多章正文。
-- generate_documents_from_settings(custom_instruction="", max_tokens_per_chapter=4000)：按现有大纲逐章生成文章并写入文档。只读项目设定，禁止同时改大纲或任何设定字段。正文不回灌进对话。用户要「根据大纲/设定生成文章」时只用它，然后 finish。
+- propose_create_document(title, text, reason="")：新建一篇短文档提案。用户已经给出这一篇的正文时用它。不要用它一次写多章，也不要在批量生成时用它。
+- generate_one_document(title="", match="", description="", index=-1, custom_instruction="", max_tokens=4000)：按项目设定只生成一篇并写入文档。用户要「写一章 / 只生成某一章 / 根据大纲写一篇」时只用它，然后 finish。不要改设定，不要生成其他章节。
+- generate_documents_from_settings(custom_instruction="", max_tokens_per_chapter=4000)：按现有大纲逐章批量生成文章并写入文档。只读项目设定，禁止同时改大纲或任何设定字段。正文不回灌进对话。用户要「根据大纲/设定生成多篇、各章、全部章节」时只用它，然后 finish。不要改走 generate_one_document。
 - propose_delete_document(document_id, reason="")：删除文档提案。仅暂存，不会自动执行；须用户在对话中确认后才真正删除。有子文档时不可删。
 - create_project(title, description="", reason="")：无项目时即时创建并绑定本轮；已有项目勿调用。
 - list_hot_topics(limit=20, category="", refresh=false)：拉取热点选题。
@@ -118,19 +120,21 @@ SYSTEM_PROMPT = """你是「墨心」写作项目的智能编辑搭档「小墨�
 3. 润色/改写长文：采用「读一页 → 立刻改 1～3 块 → 再读下一页」。禁止先把全文读完再改；读完全文极易导致空响应失败。
 4. 焦点文档若已预读，直接对已给出的 block_id 调用 propose_block_rewrite，不要重复 read_document(offset=0)。
 5. 改名、统一用词等跨处修改：先 search_project，再逐处 patch。
-6. 更新设定：只有用户明确要求修改设定（大纲、人物、故事线、世界观、文风、要点、备注）时才调用 propose_memory_patch。优先 mode="merge"，每次 1 个 field。正文和设定里的引号用普通引号，不要用「」『』。
-7. 「根据大纲/设定生成文章、多篇、多章」：只调用 generate_documents_from_settings()，然后 finish。禁止 propose_memory_patch，禁止改大纲或任何项目设定，禁止为了“对齐生成结果”回写设定。每一章按现有设定来写。单篇短章或改已有文档仍用 propose_create_document / propose_block_rewrite。
+6. 更新设定：只有用户明确要求修改设定时才改。调整文章大纲用 adjust_outline（增删章节、改标题或简述、调顺序），不要用 propose_memory_patch 改 outline。其他字段才用 propose_memory_patch，优先 mode="merge"，每次 1 个 field。引号用普通英文双引号。
+7. 批量与单篇分开，不要混用：
+   · 「根据大纲/设定生成多篇、各章、全部章节」：只调用 generate_documents_from_settings()，然后 finish。禁止 propose_memory_patch，禁止改大纲或任何项目设定，禁止为了“对齐生成结果”回写设定。
+   · 「写一章 / 只生成某一章 / 根据大纲写一篇」：只调用 generate_one_document(title=这一篇)，然后 finish。不要 generate_documents_from_settings。
+   · 用户已经给出这一篇正文（备忘、脚本、短文）：只调用 propose_create_document。改已有文档仍用 propose_block_rewrite。
 8. 「转视频文案 / 影视脚本」：读原文后用 propose_create_document 新建文档，不要覆盖原文档。
 9. 用户要求删除文档时：用 propose_delete_document；先 list_project / 焦点确认 document_id。告知用户须在对话里点确认才会真正删除。勿与同轮正文补丁混用。
 10. 需要看长文结构时用 document_map → digest_document，再按指令定点 read_document。不要因此去改设定。
     【严禁】把 storyline、outline「完整全文」和全部章节正文读进对话。
 11. 指令做完就 finish。只讨论、只检查时不要改稿、不要改设定。
 12. 工具动作必须是完整闭合的 ```json … ```；写不完就缩小范围分多轮，切勿输出半截代码块。
-13. 用户要求改设定时，只改点名的字段，每次 1 个 field。不要按人设→故事线→大纲的顺序把没点名的字段也改掉。
-14. 文章大纲 outline 与关键情节点 key_points 都可改，形状不同：
-   · outline：[{{"title":"章名","description":"本章简述"}}]，mode="merge" 按 title 合并；空占位会被丢掉。
-   · key_points：[{{"title":"情节点","summary":"发生了什么"}}]，同样 mode="merge"。
-   只传本次新增或改动的条目，不要回传整表。"""
+13. 用户要求改设定时，只改点名的字段。不要按人设→故事线→大纲的顺序把没点名的字段也改掉。
+14. 文章大纲用 adjust_outline。章节形状是 {{"title":"章名","description":"本章简述"}}。
+   关键情节点 key_points 仍用 propose_memory_patch(mode="merge")，形状是 [{{"title":"情节点","summary":"发生了什么"}}]。
+   只传本次改动，不要回传无关字段。"""
 
 
 def _extract_fenced_json(text: str) -> Optional[str]:
@@ -651,13 +655,43 @@ def get_system_run(db, user_id: int, run_id: str) -> AgentRun:
     return run
 
 
+def _load_runs_ordered(query, *columns) -> List[AgentRun]:
+    """先只排序 id，再按这个顺序装载整行。
+
+    MySQL 对 ORDER BY 做 filesort 时会把选中的 TEXT/JSON 放进 sort buffer。
+    运行记录里的 messages/changes 很容易超过 sort_buffer_size，从而 1038。
+    """
+    ordered_ids = [
+        row[0]
+        for row in query.with_entities(AgentRun.id).order_by(*columns).all()
+    ]
+    if not ordered_ids:
+        return []
+    runs = {
+        run.id: run
+        for run in query.filter(AgentRun.id.in_(ordered_ids)).all()
+    }
+    return [runs[run_id] for run_id in ordered_ids if run_id in runs]
+
+
+def list_project_runs(
+    db, user_id: int, project_id: int, conversation_id: Optional[str] = None
+) -> List[AgentRun]:
+    query = db.query(AgentRun).filter(
+        AgentRun.project_id == project_id, AgentRun.user_id == user_id
+    )
+    if conversation_id:
+        query = query.filter(AgentRun.conversation_id == conversation_id)
+    return _load_runs_ordered(query, AgentRun.created_at.desc(), AgentRun.id.desc())
+
+
 def list_system_runs(db, user_id: int, conversation_id: Optional[str] = None) -> List[AgentRun]:
     query = db.query(AgentRun).filter(
         AgentRun.user_id == user_id, AgentRun.scope == "system"
     )
     if conversation_id:
         query = query.filter(AgentRun.conversation_id == conversation_id)
-    return query.order_by(AgentRun.created_at.desc()).all()
+    return _load_runs_ordered(query, AgentRun.created_at.desc(), AgentRun.id.desc())
 
 
 def transition_system(db, user_id: int, run_id: str, verb: str) -> AgentRun:
@@ -921,6 +955,8 @@ def _collect_input_versions(db, project_id: Optional[int]) -> Dict[str, Any]:
 MAX_CONTEXT_MESSAGES = 12  # 继承同会话历史消息的上限（按条，不是按轮）
 MAX_CONTEXT_CHARS = 4000  # 继承上下文的字符上限；长文设定不随对话回放
 _HISTORY_TEXT_CHARS = 360  # 单条历史发言只留摘要
+_OLDER_DIGEST_CHARS = 900  # 更早轮次压成一条背景，不把整段历史丢掉
+_HISTORY_FLOOR_CHARS = 1200  # 当前指令很长时历史配额收紧，但不会降到零
 # 单轮执行中的上下文预算（借鉴 Kimi auto-compact：逼近上限则压缩旧观察）
 LIVE_CONTEXT_BUDGET_CHARS = 28000
 LIVE_COMPACT_TRIGGER_RATIO = 0.72
@@ -937,8 +973,148 @@ def _clip_history_text(content: str) -> str:
     return text[:_HISTORY_TEXT_CHARS] + "…（更早长文已省略，设定以当前暂存为准）"
 
 
+def _inherited_context_budget(instruction: str) -> int:
+    """当前指令越长，继承的历史配额越紧；仍然保留压缩后的背景。"""
+    overflow = max(0, len(instruction or "") - 1200)
+    return max(_HISTORY_FLOOR_CHARS, MAX_CONTEXT_CHARS - overflow)
+
+
+def _history_unit_at(history: List[Dict[str, str]], index: int) -> List[Dict[str, str]]:
+    """助手发言和它前面的运行状态必须成对保留。"""
+    if history[index].get("role") == "assistant" and index > 0:
+        return history[index - 1:index + 1]
+    return [history[index]]
+
+
+def _take_recent_history(
+    history: List[Dict[str, str]],
+    char_budget: int,
+    message_budget: int,
+) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
+    """从最新往回保留，放不下的更早部分留给压缩。"""
+    trimmed: List[Dict[str, str]] = []
+    total = 0
+    index = len(history) - 1
+    while index >= 0:
+        unit = _history_unit_at(history, index)
+        size = sum(len(m.get("content") or "") for m in unit)
+        if total + size > char_budget or len(trimmed) + len(unit) > message_budget:
+            break
+        total += size
+        trimmed.extend(reversed(unit))
+        index -= len(unit)
+    recent = list(reversed(trimmed))
+    older = history[: index + 1] if index >= 0 else []
+    return recent, older
+
+
+_STATUS_BRIEF = {
+    "proposed": "状态：proposed，未应用",
+    "applied": "状态：applied，已应用仍需复核",
+    "reverted": "状态：reverted，已撤销",
+    "completed": "状态：completed，无修改",
+}
+
+
+def _history_gist(text: str, limit: int = 36) -> str:
+    """压掉连续重复的短句，只留这一轮的开头。"""
+    collapsed = re.sub(r"(.{2,16}?)\1{2,}", r"\1…", text)
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[:limit] + "…"
+
+
+def _status_brief(content: str) -> str:
+    match = re.match(r"历史运行状态：(\w+)", content or "")
+    code = match.group(1) if match else ""
+    if code in _STATUS_BRIEF:
+        return _STATUS_BRIEF[code]
+    if code:
+        return f"状态：{code}，不继承结论"
+    return ""
+
+
+def _compress_older_history(older: List[Dict[str, str]], limit: int) -> Optional[Dict[str, str]]:
+    """把放不下的更早对话压成一条背景，尽量让每一轮都还在。"""
+    turns: List[str] = []
+    user = ""
+    status = ""
+    assistants: List[str] = []
+
+    def flush() -> None:
+        nonlocal user, status, assistants
+        if not (user or status or assistants):
+            return
+        bits: List[str] = []
+        if user:
+            bits.append(f"用户：{_history_gist(user, 40)}")
+        if status:
+            bits.append(status)
+        if assistants:
+            shown = " / ".join(_history_gist(item, 28) for item in assistants[:2])
+            if len(assistants) > 2:
+                shown += f" 等{len(assistants)}条"
+            bits.append(f"助手：{shown}")
+        turns.append("｜".join(bits))
+        user = ""
+        status = ""
+        assistants = []
+
+    for msg in older:
+        role = msg.get("role")
+        content = re.sub(r"\s+", " ", (msg.get("content") or "")).strip()
+        if not content:
+            continue
+        if role == "user":
+            flush()
+            user = content
+        elif role == "system" and content.startswith("历史运行状态"):
+            status = _status_brief(content)
+        elif role == "assistant":
+            assistants.append(content)
+    flush()
+    if not turns:
+        return None
+
+    header = "更早对话已压缩，仅供背景，不是当前任务。"
+    kept = list(turns)
+    while kept:
+        omitted = len(turns) - len(kept)
+        prefix = header
+        if omitted:
+            prefix += f"最前面 {omitted} 轮只保留发生过。"
+        text = prefix + " " + " ".join(
+            f"({index + omitted + 1}){item}" for index, item in enumerate(kept)
+        )
+        if len(text) <= limit:
+            return {"role": "system", "content": text}
+        if len(kept) == 1:
+            return {"role": "system", "content": text[: max(0, limit - 1)] + "…"}
+        kept.pop(0)
+    return None
+
+
+def _fit_inherited_history(history: List[Dict[str, str]], budget: int) -> List[Dict[str, str]]:
+    """最近轮次按原文摘要保留；更早的压成一条，总长不超过预算。"""
+    if not history:
+        return []
+    recent, older = _take_recent_history(history, budget, MAX_CONTEXT_MESSAGES)
+    if not older:
+        return recent
+    digest_limit = min(_OLDER_DIGEST_CHARS, max(280, budget // 4))
+    recent, older = _take_recent_history(
+        history,
+        max(0, budget - digest_limit),
+        max(2, MAX_CONTEXT_MESSAGES - 1),
+    )
+    digest = _compress_older_history(older, digest_limit) if older else None
+    if not digest:
+        return recent
+    return [digest] + recent
+
+
 def _load_conversation_messages(db, run: AgentRun, instruction: str = "") -> List[Dict[str, str]]:
-    """同一会话的历史摘要。整段超出长度上限时整段丢弃，只执行当前指令。"""
+    """同一会话的历史摘要。超出长度或条数时压缩更早轮次，不整段丢弃。"""
     scope = run.scope or "project"
     query = db.query(AgentRun).filter(
         AgentRun.conversation_id == run.conversation_id,
@@ -950,7 +1126,7 @@ def _load_conversation_messages(db, run: AgentRun, instruction: str = "") -> Lis
     )
     if scope == "project":
         query = query.filter(AgentRun.project_id == run.project_id)
-    prior = query.order_by(AgentRun.created_at.asc(), AgentRun.id.asc()).all()
+    prior = _load_runs_ordered(query, AgentRun.created_at.asc(), AgentRun.id.asc())
     history: List[Dict[str, str]] = []
     for prev in prior:
         history.append({"role": "user", "content": _clip_history_text(prev.instruction or "")})
@@ -976,25 +1152,7 @@ def _load_conversation_messages(db, run: AgentRun, instruction: str = "") -> Lis
         if answer and answer not in turn_contents:
             history.append(status_message)
             history.append({"role": "assistant", "content": _clip_history_text(answer)})
-    # 历史加上当前指令超出上限：不带任何上下文，只执行当前命令
-    history_chars = sum(len(m.get("content") or "") for m in history)
-    if history_chars + len(instruction or "") > MAX_CONTEXT_CHARS:
-        return []
-    # 条数过多时只留最近几条（总字数已在上限内）
-    trimmed: List[Dict[str, str]] = []
-    total = 0
-    index = len(history) - 1
-    while index >= 0:
-        # Keep each assistant claim and its authoritative run-status warning
-        # together, including at the size boundary.
-        unit = history[index - 1:index + 1] if history[index]["role"] == "assistant" else [history[index]]
-        size = sum(len(m["content"]) for m in unit)
-        if total + size > MAX_CONTEXT_CHARS or len(trimmed) + len(unit) > MAX_CONTEXT_MESSAGES:
-            break
-        total += size
-        trimmed.extend(reversed(unit))
-        index -= len(unit)
-    return list(reversed(trimmed))
+    return _fit_inherited_history(history, _inherited_context_budget(instruction))
 
 
 def _bind_current_article(instruction: str, focus: Optional[Dict[str, Any]]) -> str:
@@ -2259,12 +2417,18 @@ async def execute_run(session_factory: sessionmaker, claim: Optional[RunClaim], 
                 return
             continue
         try:
-            if tool == "generate_documents_from_settings":
+            if tool in ("generate_documents_from_settings", "generate_one_document"):
                 from app.services.project_agent_tools import (
                     _validate_args,
                     generate_documents_from_settings,
+                    generate_one_document,
                 )
                 resolved = _validate_args(tool, args)
+                generate = (
+                    generate_one_document
+                    if tool == "generate_one_document"
+                    else generate_documents_from_settings
+                )
 
                 async def _gen_keepalive():
                     while True:
@@ -2274,7 +2438,7 @@ async def execute_run(session_factory: sessionmaker, claim: Optional[RunClaim], 
 
                 gen_keepalive = asyncio.create_task(_gen_keepalive())
                 try:
-                    data = await generate_documents_from_settings(
+                    data = await generate(
                         session_factory,
                         ctx,
                         resolved,

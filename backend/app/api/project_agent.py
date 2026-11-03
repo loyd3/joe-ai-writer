@@ -55,14 +55,9 @@ def list_agent_runs(
 ):
     """列出项目的智能体运行（新→旧）；可按会话过滤。"""
     _check_project_owner(db, project_id, current_user["id"])
-    from app.models.project_agent import AgentRun
-
-    query = db.query(AgentRun).filter(
-        AgentRun.project_id == project_id, AgentRun.user_id == current_user["id"]
+    runs = project_agent_service.list_project_runs(
+        db, current_user["id"], project_id, conversation_id=conversation_id
     )
-    if conversation_id:
-        query = query.filter(AgentRun.conversation_id == conversation_id)
-    runs = query.order_by(AgentRun.created_at.desc()).all()
     return [project_agent_service.run_to_dict(run) for run in runs]
 
 

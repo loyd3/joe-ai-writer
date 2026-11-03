@@ -52,4 +52,8 @@ class AgentRun(Base):
 
     __table_args__ = (
         Index("ix_agent_runs_status_lease", "status", "lease_until"),
+        # 列表按项目/用户/时间倒序。索引覆盖排序键，避免把 messages 等大字段送进 filesort。
+        Index("ix_agent_runs_project_user_created", "project_id", "user_id", "created_at"),
+        Index("ix_agent_runs_user_scope_created", "user_id", "scope", "created_at"),
+        Index("ix_agent_runs_conversation_created", "conversation_id", "created_at"),
     )

@@ -30,8 +30,9 @@ def _init_database(max_retries: int = 10, delay: float = 2.0) -> bool:
     for attempt in range(1, max_retries + 1):
         try:
             Base.metadata.create_all(bind=engine)
-            from app.services.agent_schema import ensure_agent_messages
+            from app.services.agent_schema import ensure_agent_messages, ensure_agent_run_list_indexes
             ensure_agent_messages(engine)
+            ensure_agent_run_list_indexes(engine)
             return True
         except Exception as e:
             last_err = e

@@ -1251,6 +1251,7 @@ class AIWritingService:
         custom_instruction: Optional[str] = None,
         user_id: Optional[int] = None,
         style_agent_id: Optional[int] = None,
+        memory_context: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """批量/多轮次生成章节内容
 
@@ -1258,10 +1259,11 @@ class AIWritingService:
         """
         from app.models.models import Document
 
-        # 获取项目记忆上下文
-        memory_context = AIMemoryService.build_memory_context(
-            db, project_id, style_agent_id
-        )
+        # 智能体逐章生成时传入压缩后的设定，避免整份大纲重复撑满上下文
+        if not (memory_context and memory_context.strip()):
+            memory_context = AIMemoryService.build_memory_context(
+                db, project_id, style_agent_id
+            )
         if not memory_context.strip():
             error_chunk = AIGenerateChunk(
                 type="error",
