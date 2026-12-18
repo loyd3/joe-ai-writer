@@ -1601,99 +1601,27 @@ def _outline_nodes_for_generation(ctx: ProjectAgentContext, db: Session) -> List
     return nodes
 
 
-_CHAPTER_CONTEXT_CHARS = 4200
-
-
-def _fit_chapter_text(text: str, limit: int) -> str:
-    text = (text or "").strip()
-    if limit <= 0 or not text:
-        return ""
-    if len(text) <= limit:
-        return text
-    return text[: max(1, limit - 1)] + "…"
-
-
-def _setting_text(value: Any) -> str:
-    if value in (None, "", [], {}):
-        return ""
-    if isinstance(value, str):
-        return value.strip()
-    try:
-        return json.dumps(value, ensure_ascii=False)
-    except Exception:
-        return str(value).strip()
-
-
-def _memory_snapshot(ctx: ProjectAgentContext, db: Optional[Session]) -> Dict[str, Any]:
-    staged = ctx.staged_memory if isinstance(getattr(ctx, "staged_memory", None), dict) else {}
-    if any(staged.get(field) not in (None, "", [], {}) for field in (
-        "characters", "storyline", "outline", "world_building", "writing_style", "key_points", "notes",
-    )):
-        return staged
-    if db is None or not getattr(ctx, "project_id", None):
-        return staged
-    memory = db.query(AIMemory).filter(AIMemory.project_id == ctx.project_id).first()
-    if memory is None:
-        return staged
-    return {
-        field: coerce_memory_field(field, getattr(memory, field, None))
-        for field in (
-            "characters", "storyline", "outline", "world_building",
-            "writing_style", "key_points", "notes",
-        )
-    }
-
-
 def _chapter_memory_context(
     ctx: ProjectAgentContext,
     db: Optional[Session],
     nodes: List[dict],
     index: int,
 ) -> str:
-    """单章提示只保留当前位置、本章简述和裁剪后的设定，不重复整份大纲正文。"""
-    total = len(nodes) or 1
-    index = min(max(index, 0), total - 1)
-    node = nodes[index] if nodes else {}
-    title_lines = [f"{i + 1}. {item.get('title') or '未命名'}" for i, item in enumerate(nodes)]
-    if title_lines and index < len(title_lines):
-        title_lines[index] += " ← 当前"
-    outline = "\n".join(title_lines)
-    if len(outline) > 900:
-        start = max(0, index - 2)
-        end = min(total, index + 3)
-        window = [
-            f"{i + 1}. {nodes[i].get('title') or '未命名'}" + (" ← 当前" if i == index else "")
-            for i in range(start, end)
-        ]
-        outline = f"共 {total} 章，只保留邻近标题：\n" + "\n".join(window)
-    lines = [
-        "=== 项目设定（已压缩，只写当前这一章）===",
-        "【文章大纲】",
-        outline or "（无）",
-    ]
-    description = _fit_chapter_text(str(node.get("description") or ""), 700)
-    if description:
-        lines.extend(["【本章要写】", description])
-    used = len("\n".join(lines))
-    snapshot = _memory_snapshot(ctx, db)
-    for field, label in (
-        ("characters", "角色"),
-        ("storyline", "故事线"),
-        ("world_building", "世界观"),
-        ("writing_style", "文风"),
-        ("key_points", "情节点"),
-        ("notes", "备注"),
-    ):
-        remaining = _CHAPTER_CONTEXT_CHARS - used
-        if remaining < 80:
-            break
-        text = _fit_chapter_text(_setting_text(snapshot.get(field)), min(700, remaining - 20))
-        if not text:
-            continue
-        block = f"【{label}】{text}"
-        lines.append(block)
-        used += len(block) + 1
-    return "\n".join(lines)
+    """单章上下文统一走 StoryContextService（与直接写作同一套逻辑）。
+
+    只包含当前章描述、当前角色、文风智能体、上一章结尾等；不重复别的章节正文。
+    传 staged_memory 以保留智能体在同一 run 内已暂存的设定修改。
+    """
+    from app.services.story_context_service import StoryContextService
+
+    return StoryContextService.build_chapter_context(
+        db,
+        getattr(ctx, "project_id", None),
+        node=nodes[index] if nodes and 0 <= index < len(nodes) else {},
+        outline_nodes=nodes,
+        index=index,
+        staged_memory=getattr(ctx, "staged_memory", None),
+    )
 
 
 def _project_rules_for_chapter(
@@ -1702,10 +1630,9 @@ def _project_rules_for_chapter(
     node: dict,
     index: int,
     total: int,
-    previous_summary: str,
     custom_instruction: str,
 ) -> str:
-    """写作约束。设定正文由压缩后的 memory_context 单独提供，这里不再重复整份大纲。"""
+    """写作约束。设定正文与上一章结尾由统一的章节上下文提供，这里不再重复。"""
     lines = [
         "写这一章时必须符合本项目的规则，由你按这些规则成文，不要另起一套设定：",
         "- 人物使用设定中的姓名、关系、性格和目标，不要换名，不要改已写明的感情走向。",
@@ -1713,9 +1640,6 @@ def _project_rules_for_chapter(
         "- 文风遵循项目写作风格；有文风智能体时以该智能体为准。",
         f"- 这是第 {index + 1}/{total} 章「{node.get('title') or ''}」。",
     ]
-    if previous_summary:
-        lines.append("上一章结尾，本章需接上，不要重写上一章：")
-        lines.append(previous_summary[:400])
     if custom_instruction:
         lines.append("用户本轮的额外要求（不能违背上面的项目规则）：")
         lines.append(custom_instruction)
@@ -1805,7 +1729,6 @@ async def generate_documents_from_settings(
     pending = [node for node in nodes if node["title"] not in existing_titles]
     skipped = [node["title"] for node in nodes if node["title"] in existing_titles]
     total = len(nodes)
-    previous_summary = ""
     for index, node in enumerate(nodes):
         title = node["title"]
         if title in existing_titles:
@@ -1818,7 +1741,6 @@ async def generate_documents_from_settings(
             node=node,
             index=index,
             total=total,
-            previous_summary=previous_summary,
             custom_instruction=custom,
         )
         with session_factory() as db:
@@ -1874,8 +1796,7 @@ async def generate_documents_from_settings(
                 })
             document.content = blocks
             db.commit()
-        previous_summary = text.replace("\n", " ")[:400]
-        preview = previous_summary[:80]
+        preview = text.replace("\n", " ")[:80]
         ctx._append_change({
             "id": str(uuid.uuid4()),
             "kind": "create_document",
@@ -2010,7 +1931,6 @@ async def generate_one_document(
         node=node,
         index=chapter_index,
         total=len(chapter_nodes),
-        previous_summary="",
         custom_instruction=custom,
     )
     from app.utils.document_format import parse_formatted_text_to_blocks
