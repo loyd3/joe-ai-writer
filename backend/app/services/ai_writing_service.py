@@ -34,6 +34,17 @@ class AIWritingService:
 
 写完自检：是否通顺自然；比喻是否过多；有没有为去AI而故意写碎。"""
 
+    # 章节写作的叙事规则：只管结构、节奏与人物呈现，不替代上面的去机感规则。
+    CHAPTER_CRAFT_RULES = """【章节写作规则】
+1. 只写当前这一章：完成本章任务，不提前解决后文悬念，不跳过本章应走的剧情。
+2. 每章至少一个完整推进：主角想要什么 → 什么挡着他 → 他做了什么 → 出现转折 → 他得到/失去什么 → 留下新问题。
+3. 用行为、语言、神态、身体反应、他人反应和具体物件呈现人物与情绪；不要直接贴“他很……”“她心中涌起复杂的情绪”这类标签。
+4. 开头直接进入当前场景，不用大段前情回顾和世界观说明；设定只在人物需要时用最短的句子带出。
+5. 对话必须推动剧情、暴露人物或制造冲突；每个主要角色按自己的用词和语气说话，不要所有人一个腔调。
+6. 五感细节一次用两三处即可，服务场景，不堆砌；少用四字成语、排比和空泛比喻。
+7. 章末停在动作、台词或新问题上；禁止总结道理、升华主题、抒情收尾。不要写“本章完”“未完待续”。
+8. 允许主角失败、误判或付出代价；不要让反派为了让主角赢而降智，不要用巧合轻易解决主要矛盾。"""
+
     # 生成后二遍：去机感，但保持自然连贯
     HUMANIZE_PROMPT = """你是文本润色员。下面是一篇已写好的中文正文。请只做「去机感、更自然」的改写，不要扩写情节、不要换结局、不要加标题或说明。
 
@@ -41,7 +52,7 @@ class AIWritingService:
 1. 删掉过多的比喻/通感；能直写就直写。
 2. 拆开排比与工整对仗，改成自然散句——但仍要通顺连贯，不要改成半截话或意识流碎片。
 3. 若文风过碎（短句连打、断句跳跃），把它们接成完整、好读的句子与段落。
-4. 若结尾在呼应开头或用精致比喻收束，改成自然、不刻意的收法。
+4. 若结尾在呼应开头或用精致比喻收束，改成自然、不刻意的收法；但必须保留章末的悬念、未解决的问题和未完成的动作，不得把结尾改成总结、点题或封闭式收束。
 5. 整体语气自然流畅，像人手叙述；句长可略有变化，但以可读性为先，禁止故意堆短句。
 6. 保留原有事实、人名、情节走向与大致篇幅（字数变化不超过 ±15%）。
 
@@ -1177,6 +1188,8 @@ class AIWritingService:
             "",
             AIWritingService.ANTI_AI_STYLE_RULES,
             "",
+            AIWritingService.CHAPTER_CRAFT_RULES,
+            "",
             "【格式约定·必须】写入编辑器后会自动按标记排版,请严格使用:",
             "- 小节标题:单独一行,以 ## 开头,如 ## 场景一(不要用单个 #,不要用 **加粗**)",
             "- 子标题:单独一行,以 ### 开头",
@@ -1258,13 +1271,14 @@ class AIWritingService:
         基于大纲节点列表,逐章生成内容,每章完成后发送进度更新
         """
         from app.models.models import Document
+        from app.services.story_context_service import StoryContextService
 
-        # 智能体逐章生成时传入压缩后的设定，避免整份大纲重复撑满上下文
-        if not (memory_context and memory_context.strip()):
-            memory_context = AIMemoryService.build_memory_context(
-                db, project_id, style_agent_id
-            )
-        if not memory_context.strip():
+        # 直接写作（前端 batch-generate）与智能体写作共用同一套章节上下文；
+        # 智能体已预构造的上下文通过 memory_context 传入，不再重复构建。
+        explicit_memory_context = (memory_context or "").strip()
+        if not explicit_memory_context and not StoryContextService.has_context(
+            db, project_id, style_agent_id
+        ):
             error_chunk = AIGenerateChunk(
                 type="error",
                 error_message="该项目暂无设定内容,请先在「项目设定」中填写大纲、角色或世界观后再生成。"
@@ -1305,9 +1319,19 @@ class AIWritingService:
             )
             yield json.dumps(chunk.dict(), ensure_ascii=False)
 
+            # 构建本章上下文：只含当前章要用的设定、角色、文风与上一章结尾。
+            chapter_memory_context = explicit_memory_context or StoryContextService.build_chapter_context(
+                db,
+                project_id,
+                node=node,
+                outline_nodes=outline_nodes,
+                index=idx,
+                style_agent_id=style_agent_id,
+            )
+
             # 构建 prompt
             messages = AIWritingService._build_chapter_prompt(
-                memory_context=memory_context,
+                memory_context=chapter_memory_context,
                 outline_node=node,
                 previous_context=accumulated_content,
                 custom_instruction=custom_instruction,
@@ -1326,7 +1350,7 @@ class AIWritingService:
                         if len(so_far) >= estimated_chars_per_chapter:
                             break
                         messages = AIWritingService._build_chapter_prompt(
-                            memory_context=memory_context,
+                            memory_context=chapter_memory_context,
                             outline_node=node,
                             previous_context=so_far[-2000:],
                             custom_instruction=(custom_instruction or "") + f"\n请从上文断点处继续写,还需约{max(0, estimated_chars_per_chapter - len(so_far))}字,不要重复已有内容。",

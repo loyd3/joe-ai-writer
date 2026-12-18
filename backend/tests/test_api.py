@@ -38,6 +38,22 @@ def client(db):
 
     app.dependency_overrides[get_db] = override_get_db
     with TestClient(app) as c:
+        # 当前 API 要求登录；先注册/登录，再把令牌挂到测试客户端上。
+        register = c.post(
+            "/api/auth/register",
+            json={
+                "email": "tester@example.com",
+                "username": "tester",
+                "password": "secret123",
+            },
+        )
+        assert register.status_code == 200, register.text
+        login = c.post(
+            "/api/auth/login",
+            data={"username": "tester", "password": "secret123"},
+        )
+        assert login.status_code == 200, login.text
+        c.headers.update({"Authorization": f"Bearer {login.json()['access_token']}"})
         yield c
     app.dependency_overrides.clear()
 
@@ -71,7 +87,7 @@ def test_update_project(client):
     project_id = create_res.json()["id"]
 
     # 更新
-    response = client.put(f"//api/projects/{project_id}", json={"title": "新名称"})
+    response = client.put(f"/api/projects/{project_id}", json={"title": "新名称"})
     assert response.status_code == 200
     assert response.json()["title"] == "新名称"
 
